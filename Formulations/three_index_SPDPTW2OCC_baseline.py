@@ -817,11 +817,11 @@ for vineq in ['None']: # ['SOP-k','2PC-k>','RC','Arc','Incom'] ['None','SOP-k','
 
                 ####### Global Fixation used to avoid checking if a combination is in a feasible set############
                 #  if x_ijk = 0 if z_UB[(i if i in P else i-n),k]==0 or z_UB[(j if j in P else j-n)]==0 or ei[i]+tij[i,j]+si[j]>Lk[k]
-                aijk = {(i,j,k): (0 if (max(ei[i],min(Ek[k],li[i]))+tij[i,j]+si[j] > Lk[k] 
-                                    or x_UB[(i,j)] == 0
-                                    or z_UB[(i if i in P else i-num_requests),k] == 0 
-                                    or z_UB[(j if j in P else j-num_requests),k] == 0 
-                                    ) 
+                aijk = {(i,j,k): (0 if (max(ei[i],min(Ek[k],li[i]))+tij[i,j]+si[j] > Lk[k]
+                        or x_ind[(i,j)] == 0 # x_UB[(i,j)] == 0
+                        or z_UB[(i if i in P else i-num_requests),k] == 0
+                        or z_UB[(j if j in P else j-num_requests),k] == 0
+                        )
                         else 1) for i in P+D for j in P+D for k in K if i!=j} # for links in A2
                 aijk = {**aijk,**{ (0,j,k) :(0 if ( z_UB[(j,k)] == 0 ) else 1) for j in P for k in K}} #add to it links in A1 i=0 and j in Pickups
                 aijk = {**aijk,**{ (i,2*n+1,k) :(0 if ( z_UB[(i-num_requests,k)] == 0 ) else 1) for i in D for k in K if i!=0} }#add to it links in A3 i in destination and j in 2*n+1
