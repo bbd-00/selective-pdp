@@ -43,7 +43,7 @@ from solve_exact_mip import solve_exact_mip
 
 
 # ── Tunable parameters ────────────────────────────────────────────────────────
-INSTANCE_DIR      = "InstanceswithDemand"  # folder relative to the repo root, e.g.
+INSTANCE_DIR      = "UpdatedInstances/converted_ropke_instances_part"  # folder relative to the repo root, e.g.
                                            # "UpdatedInstances/converted_sun_120_rev"
 MAX_REQ           = 100              # largest REQ size to include
 RUN_EXACT         = False            # False: skip the exact MIP (two-way pricing comparison)
