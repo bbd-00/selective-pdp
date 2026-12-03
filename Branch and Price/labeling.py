@@ -41,6 +41,7 @@ Reading order: solve → _successors → _extend → _mark_unreachable / _can_co
 
 import heapq
 import math
+import time
 
 from pricing_bounds import TimeBudgetBound
 
@@ -72,10 +73,15 @@ def _dominates(a, b):
 
 
 class LabelingSolver:
-    def __init__(self, instance_data, vehicle_k, z_UB, x_UB, x_ind, multipliers, verbose=False):
+    def __init__(self, instance_data, vehicle_k, z_UB, x_UB, x_ind, multipliers, verbose=False,
+                 deadline=None):
         """Precompute courier k's cost rates, time windows, distances and the
         reduced gain of each eligible pickup (rev_p − π_p, minus cO for occasional).
-        x_UB is accepted only for interface parity with GraphSearchSolver."""
+        x_UB is accepted only for interface parity with GraphSearchSolver.
+        deadline: optional wall-clock time (time.time()) after which the search stops early and
+        returns the best route found so far with timed_out=True (feasible, not necessarily optimal)."""
+        self.deadline = deadline
+        self.timed_out = False
         self.k = vehicle_k
         self.x_ind = x_ind
         self.verbose = verbose
@@ -269,6 +275,12 @@ class LabelingSolver:
 
         # This loop grabs a label and extends it if feasible (it does so ordered by time)
         while heap:
+            # Time limit: stop once the deadline passes. best is set after the root's first
+            # extension (its end-depot child is the empty route), so a route is always returned.
+            if self.deadline is not None and best is not None and time.time() > self.deadline:
+                self.timed_out = True
+                break
+
             # Get first label from the heap based on smallest time
             _, _, label = heapq.heappop(heap)
 
@@ -321,4 +333,5 @@ class LabelingSolver:
             "n_bound_pruned": self.n_bound_pruned,
             "n_eligible": self.n_eligible,
             "n_excluded": self.n_excluded,
+            "timed_out": self.timed_out,
         }

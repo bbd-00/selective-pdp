@@ -162,7 +162,7 @@ def _precompute(instance, prep):
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _price_column(instance, precomp, k, pi, forbidden_pairs,
-                  pricing_algo=DEFAULT_PRICING_ALGO, pricing_stats=None):
+                  pricing_algo=DEFAULT_PRICING_ALGO, pricing_stats=None, deadline=None):
     """
     Run the selected pricing solver (GraphSearch or labeling) for courier k.
 
@@ -170,8 +170,10 @@ def _price_column(instance, precomp, k, pi, forbidden_pairs,
     forbidden_pairs: frozenset of (i, k) tuples — courier k cannot serve request i
     pricing_stats  : optional dict; the solver's bound-pruning counters and its
                      eligible / dual-excluded request counts are added to it
+    deadline       : optional wall-clock time (time.time()) at which the solver stops early
 
-    Returns a Column. Caller compares reduced cost against threshold.
+    Returns (Column, timed_out). Caller compares reduced cost against threshold. If
+    timed_out, the column is a feasible route but not necessarily the best one.
     """
     z_UB_node = dict(precomp["z_UB"])
     for (i, k_forbidden) in forbidden_pairs:
@@ -186,6 +188,7 @@ def _price_column(instance, precomp, k, pi, forbidden_pairs,
         x_ind=precomp["x_ind"],
         multipliers=pi,   # GraphSearch subtracts pi[i] from each request's revenue to form the adjusted revenue
         verbose=False,
+        deadline=deadline,
     )
     result = solver.solve()
 
@@ -205,7 +208,7 @@ def _price_column(instance, precomp, k, pi, forbidden_pairs,
         route=result["route"],
         base_profit=base_profit,
         pricing_objval=pricing_objval,
-    )
+    ), result["timed_out"]
 
 
 def _make_empty_columns(instance, precomp):
@@ -361,9 +364,11 @@ class RMP:
         if self.m.SolCount > 0:
             result = (self.m.ObjVal, [v.X for v in self.lambdas])
 
-        # Restore to continuous so further LP solves remain valid
+        # Restore to continuous so further LP solves remain valid, and lift the time limit so
+        # later LP solves are not cut short (a cut-short LP would be read as infeasible)
         for v in self.lambdas:
             v.VType = GRB.CONTINUOUS
+        self.m.Params.TimeLimit = GRB.INFINITY
         self.m.update()
         return result
 
@@ -386,7 +391,7 @@ def _courier_duals(pi, sigma, k):
 def _column_generation(instance, precomp, forbidden_pairs,
                        init_columns, verbose, add_all_columns=DEFAULT_ADD_ALL_COLUMNS,
                        pricing_algo=DEFAULT_PRICING_ALGO, pricing_stats=None,
-                       forced_pairs=frozenset()):
+                       forced_pairs=frozenset(), deadline=None):
     """
     Run column generation at a single B&B node.
 
@@ -400,9 +405,12 @@ def _column_generation(instance, precomp, forbidden_pairs,
     pricing_algo    : PRICING_GRAPHSEARCH or PRICING_LABELING
     pricing_stats   : optional dict {"time", "calls", "bound_checks", "bound_pruned"}
                       accumulated across nodes by the caller
+    deadline        : optional wall-clock time (time.time()); checked before every pricing
+                      call and passed into the pricing solver
 
-    Returns (lp_bound, all_columns, pi, mu, lambda_vals, rmp, cg_iters, n_new_cols, cg_time)
-    or None if LP is infeasible.
+    Returns (lp_bound, all_columns, pi, mu, lambda_vals, rmp, cg_iters, n_new_cols, cg_time,
+    timed_out) or None if LP is infeasible. If timed_out, CG stopped before converging, so
+    lp_bound is NOT a valid upper bound for the node (the columns found are still valid).
     """
     cg_start = time.time()
 
@@ -431,6 +439,7 @@ def _column_generation(instance, precomp, forbidden_pairs,
 
     iteration  = 0
     n_new_cols = 0
+    timed_out  = False
     while True:
         iteration += 1
 
@@ -442,9 +451,15 @@ def _column_generation(instance, precomp, forbidden_pairs,
 
         new_col_added = False
         for k in K:
+            if deadline is not None and time.time() > deadline:
+                timed_out = True
+                break
             _t = time.perf_counter()
-            col = _price_column(instance, precomp, k, _courier_duals(pi, sigma, k),
-                                forbidden_pairs, pricing_algo, pricing_stats)
+            col, pricing_timed_out = _price_column(instance, precomp, k,
+                                                   _courier_duals(pi, sigma, k), forbidden_pairs,
+                                                   pricing_algo, pricing_stats, deadline)
+            if pricing_timed_out:
+                timed_out = True
             if pricing_stats is not None:
                 pricing_stats["time"]  += time.perf_counter() - _t
                 pricing_stats["calls"] += 1
@@ -457,6 +472,14 @@ def _column_generation(instance, precomp, forbidden_pairs,
                 n_new_cols   += 1
                 if not add_all_columns:
                     break   # re-solve LP with this single new column
+            if timed_out:
+                break
+
+        if timed_out:
+            if verbose:
+                print(f"    [CG] time limit reached after {iteration} iterations "
+                      f"(not converged; LP value {lp_obj:.4f} is not a bound)")
+            break
 
         if not new_col_added:
             if verbose:
@@ -472,7 +495,8 @@ def _column_generation(instance, precomp, forbidden_pairs,
     lp_obj, pi, mu, _sigma, lambda_vals = lp_result
     cg_time = time.time() - cg_start
 
-    return lp_obj, rmp.columns, pi, mu, lambda_vals, rmp, iteration, n_new_cols, cg_time
+    return (lp_obj, rmp.columns, pi, mu, lambda_vals, rmp, iteration, n_new_cols, cg_time,
+            timed_out)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -584,7 +608,11 @@ def solve_instance_bnp(instance_path,
     Parameters
     ----------
     instance_path    : path to instance .txt file
-    time_limit       : wall-clock budget in seconds
+    time_limit       : wall-clock budget in seconds. Checked before every node, before every
+                       pricing call and inside the pricing solvers; the per-node MIP gets at
+                       most the remaining time. A node interrupted mid-CG goes back to the open
+                       set with its parent's bound. If the root itself is interrupted there is
+                       no valid bound (lp_root_bound = best_ub = None).
     mip_time_per_node: seconds given to the RMP MIP at each node for integer recovery
     use_mip_heuristic: if False, skip the MIP phase at every node (B&P stays exact;
                        incumbents then come only from integral LP solutions)
@@ -663,6 +691,11 @@ def solve_instance_bnp(instance_path,
 
     # ── Root node ──────────────────────────────────────────────────────────
     deadline = t_start + time_limit
+
+    def mip_limit():
+        # per-node MIP time, capped by the time left before the deadline
+        return max(0.0, min(mip_time_per_node, deadline - time.time()))
+
     if verbose:
         print("\n[Root] Running initial column generation ...")
 
@@ -675,6 +708,7 @@ def solve_instance_bnp(instance_path,
         add_all_columns=add_all_columns,
         pricing_algo=pricing_algo,
         pricing_stats=pricing_stats,
+        deadline=deadline,
     )
 
     if root_result is None:
@@ -686,8 +720,10 @@ def solve_instance_bnp(instance_path,
                     total_time=elapsed, status_msg="INFEASIBLE", routes=None,
                     prep_time=prep["stats"]["prep_time"], prep_stats=prep["stats"])
 
-    lp_obj, cols_root, pi, mu, lambda_vals, rmp_root, cg_iters, n_new, cg_t = root_result
-    lp_root_bound    = lp_obj
+    (lp_obj, cols_root, pi, mu, lambda_vals, rmp_root, cg_iters, n_new, cg_t,
+     root_timed_out) = root_result
+    # An unconverged root LP is not a bound, and there is no parent bound to fall back on
+    lp_root_bound    = None if root_timed_out else lp_obj
     n_nodes         += 1
     n_cg_iters_root  = cg_iters
     n_cg_iters_total += cg_iters
@@ -695,14 +731,21 @@ def solve_instance_bnp(instance_path,
     total_cg_time   += cg_t
 
     if verbose:
-        print(f"[Root] LP bound = {lp_root_bound:.4f}, "
-              f"columns in RMP = {len(cols_root)}, CG iters = {n_cg_iters_root}")
+        if root_timed_out:
+            print(f"[Root] Time limit reached during column generation — no valid bound; "
+                  f"columns in RMP = {len(cols_root)}, CG iters = {n_cg_iters_root}")
+        else:
+            print(f"[Root] LP bound = {lp_root_bound:.4f}, "
+                  f"columns in RMP = {len(cols_root)}, CG iters = {n_cg_iters_root}")
 
     # Tries the MIP phase to attempt to get an integer solution from root RMP columns
     mip_result = None
     if use_mip_heuristic:
         _t = time.time()
-        mip_result = rmp_root.solve_mip(time_limit=mip_time_per_node)
+        # If the root ran out of time, still give the MIP its normal budget so that an
+        # incumbent is reported (the only case in which the run exceeds time_limit)
+        mip_result = rmp_root.solve_mip(
+            time_limit=mip_time_per_node if root_timed_out else mip_limit())
         total_mip_time += time.time() - _t
     if mip_result:
         mip_obj, mip_lam = mip_result
@@ -726,7 +769,7 @@ def solve_instance_bnp(instance_path,
             best_routes = _extract_solution(lambda_vals, cols_root)
             if verbose:
                 print(f"[Root] LP solution is already integer: {best_primal:.4f}")
-    else:
+    elif not root_timed_out:
         # Branch at root only if LP solution is fractional
         _push_children(heap, lambda_vals, cols_root, K, P, frozenset(), frozenset(), pi,
                        lp_root_bound, next_nid, verbose, label="Root")
@@ -776,6 +819,7 @@ def solve_instance_bnp(instance_path,
             add_all_columns=add_all_columns,
             pricing_algo=pricing_algo,
             pricing_stats=pricing_stats,
+            deadline=deadline,
         )
 
         n_nodes += 1
@@ -786,10 +830,20 @@ def solve_instance_bnp(instance_path,
             n_lp_infeasible += 1
             continue
 
-        lp_obj, cols_node, pi, mu, lambda_vals, rmp_node, node_cg_iters, n_new, cg_t = node_result
+        (lp_obj, cols_node, pi, mu, lambda_vals, rmp_node, node_cg_iters, n_new, cg_t,
+         node_timed_out) = node_result
         n_cols_total     += n_new
         n_cg_iters_total += node_cg_iters
         total_cg_time    += cg_t
+
+        # Time limit hit during CG: the node's LP value is not a bound. Put the node back in the
+        # open set with its parent's bound (keeping the columns found) so best_ub stays valid.
+        if node_timed_out:
+            if verbose:
+                print(f"  [Node {nid}] Time limit reached during CG — "
+                      f"returned to open set with parent bound {node_ub:.4f}")
+            _push_node(heap, node_ub, next_nid, forbidden_pairs, forced_pairs, cols_node)
+            break
 
         if verbose:
             print(f"  [Node {nid}] LP bound = {lp_obj:.4f}, "
@@ -806,7 +860,7 @@ def solve_instance_bnp(instance_path,
         mip_result = None
         if use_mip_heuristic:
             _t = time.time()
-            mip_result = rmp_node.solve_mip(time_limit=mip_time_per_node)
+            mip_result = rmp_node.solve_mip(time_limit=mip_limit())
             total_mip_time += time.time() - _t
         if mip_result:
             mip_obj, mip_lam = mip_result
@@ -840,7 +894,11 @@ def solve_instance_bnp(instance_path,
 
     # Tightest UB at termination: best open node if heap non-empty, else tree is
     # fully exhausted and the solution is proven optimal (best_ub == best_primal).
-    best_ub = (-heap[0][0]) if heap else best_primal
+    # If the root was interrupted, no valid bound exists.
+    if root_timed_out:
+        best_ub = None
+    else:
+        best_ub = (-heap[0][0]) if heap else best_primal
 
     if best_primal == -math.inf:
         best_primal = None
@@ -850,7 +908,7 @@ def solve_instance_bnp(instance_path,
     else:
         gap = None
 
-    if remaining == 0 and best_primal is not None:
+    if remaining == 0 and not root_timed_out and best_primal is not None:
         status = "OPTIMAL"
     elif best_primal is not None:
         status = "TIME_LIMIT"
@@ -863,8 +921,8 @@ def solve_instance_bnp(instance_path,
         print(f"\n{'='*65}")
         print(f"B&P done:  status={status}  nodes={n_nodes}  "
               f"time={elapsed:.1f}s")
-        print(f"  LP root bound : {lp_root_bound:.4f}" if lp_root_bound else "  LP root bound: N/A")
-        print(f"  Best UB       : {best_ub:.4f}"        if best_ub       else "  Best UB: N/A")
+        print(f"  LP root bound : {lp_root_bound:.4f}" if lp_root_bound is not None else "  LP root bound: N/A")
+        print(f"  Best UB       : {best_ub:.4f}"        if best_ub is not None else "  Best UB: N/A")
         print(f"  Best integer  : {best_primal:.4f}"    if best_primal is not None else "  Best integer: None")
         print(f"  Root gap      : {root_gap:.2f}%"      if root_gap is not None else "  Root gap: N/A")
         print(f"  Final gap     : {gap:.2f}%"           if gap is not None else "  Final gap: N/A")

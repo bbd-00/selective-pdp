@@ -4,13 +4,15 @@ Based on the provided pseudocode.
 """
 
 import math
+import time
 from typing import Dict, List, Tuple, Set, Optional
 
 from pricing_bounds import TimeBudgetBound
 
 
 class GraphSearchSolver:
-    def __init__(self, instance_data, vehicle_k, z_UB, x_UB, x_ind, multipliers, verbose=False):
+    def __init__(self, instance_data, vehicle_k, z_UB, x_UB, x_ind, multipliers, verbose=False,
+                 deadline=None):
         """
         Initialize GraphSearch solver for a single vehicle subproblem.
         
@@ -19,7 +21,12 @@ class GraphSearchSolver:
             vehicle_k: The vehicle index to solve for
             multipliers: Dictionary {pickup_id: multiplier_value}
             verbose: Whether to print debug info
+            deadline: optional wall-clock time (time.time()) after which the search stops early;
+                      the best route found so far is then returned with timed_out=True
+                      (a feasible route, but not necessarily optimal)
         """
+        self.deadline = deadline
+        self.timed_out = False
         self.instance = instance_data
         self.k = vehicle_k
         self.u = multipliers
@@ -292,6 +299,13 @@ class GraphSearchSolver:
         # Line 1-3: Base case - all vehicles processed
         if k == 0:
             return
+
+        # Time limit: once the deadline passes, unwind the recursion without exploring further
+        if self.timed_out:
+            return
+        if self.deadline is not None and time.time() > self.deadline:
+            self.timed_out = True
+            return
         
         # Line 4-6: Check feasibility
         if not self._check_feasibility(P_tilde, R_tilde, D_tilde):
@@ -481,4 +495,5 @@ class GraphSearchSolver:
             'n_bound_pruned': self.n_bound_pruned,
             'n_eligible': self.n_eligible,
             'n_excluded': self.n_excluded,
+            'timed_out': self.timed_out,
         }
